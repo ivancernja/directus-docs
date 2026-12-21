@@ -12,7 +12,7 @@ description: Run Directus as an Encore service, with its Postgres database, file
 
 [Encore](https://encore.dev) runs applications locally and deploys them to your own AWS or GCP account, provisioning the infrastructure their code declares. In this tutorial you will run Directus from npm as an Encore service whose entry file declares a Postgres database, a bucket for uploaded files, a Redis instance and two secrets, and hands their connection details to Directus through the environment variables it already reads.
 
-Locally, `encore run` starts Postgres in Docker and keeps uploaded files on your machine. Deployed, Encore provisions a managed database (RDS or Cloud SQL), a bucket (S3 or Cloud Storage) and Redis (ElastiCache or Memorystore) in your cloud account, along with the networking and permissions between them.
+Locally, `encore run` starts Postgres directly on your machine and stores uploaded files locally. Deployed, Encore provisions a managed database (RDS or Cloud SQL), a bucket (S3 or Cloud Storage) and Redis (ElastiCache or Memorystore) in your cloud account, along with the networking and permissions between them.
 
 ::callout{icon="i-lucide-info" title="Adding Directus to an existing Encore app"}
 The [`typescript-directus` template](https://github.com/encoredev/examples/tree/main/services/typescript-directus) adds Directus as a service to an Encore app you already have, served under `/directus`.
@@ -25,7 +25,6 @@ encore service new directus -t typescript-directus
 ## Before You Start
 
 - Node.js 26 or later, which Directus 12.6 and later require.
-- Docker, which runs the local Postgres database.
 - The Encore CLI, installed with Homebrew or by following the [installation guide](https://encore.dev/docs/install) for other platforms.
 
 ```bash [Terminal]
