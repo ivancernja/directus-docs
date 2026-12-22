@@ -7,49 +7,46 @@ technologies:
 authors:
   - name: Ivan Cernja
     title: Guest Author
-description: Run Directus as an Encore service, with its Postgres database, file storage, Redis and secrets declared in code and provisioned both locally and in your own AWS or GCP account.
+description: Run Directus locally and deploy it to AWS or GCP with Encore, using Postgres, Redis and the built-in Directus file storage drivers.
 ---
 
-[Encore](https://encore.dev) runs applications locally and deploys them to your own AWS or GCP account, provisioning the infrastructure their code declares. In this tutorial you will run Directus from npm as an Encore service whose entry file declares a Postgres database, a bucket for uploaded files, a Redis instance and two secrets, and hands their connection details to Directus through the environment variables it already reads.
+Run Directus locally with Postgres, log into the Studio and upload a file. Then deploy the same project to your AWS or Google Cloud account. [Encore](https://encore.dev/docs/quick-start) starts Postgres directly on your machine, and Directus stores local uploads in `./uploads`.
 
-Locally, `encore run` starts Postgres directly on your machine and stores uploaded files locally. Deployed, Encore provisions a managed database (RDS or Cloud SQL), a bucket (S3 or Cloud Storage) and Redis (ElastiCache or Memorystore) in your cloud account, along with the networking and permissions between them.
-
-::callout{icon="i-lucide-info" title="Adding Directus to an existing Encore app"}
-The [`typescript-directus` template](https://github.com/encoredev/examples/tree/main/services/typescript-directus) adds Directus as a service to an Encore app you already have, served under `/directus`.
-
-```bash [Terminal]
-encore service new directus -t typescript-directus
-```
-::
+In your cloud, Encore provisions compute, Postgres (RDS or Cloud SQL), Redis (ElastiCache or Memorystore) and networking. Directus uses its built-in S3 or Google Cloud Storage driver for uploads. You supply a private bucket and grant access to the service. You can use a bucket you already manage with Terraform.
 
 ## Before You Start
 
 - Node.js 26 or later, which Directus 12.6 and later require.
-- The Encore CLI, installed with Homebrew or by following the [installation guide](https://encore.dev/docs/install) for other platforms.
+- Git and npm.
+- The Encore CLI, installed with Homebrew or by following the [installation guide](https://encore.dev/docs/installation) for other platforms.
 
 ```bash [Terminal]
 brew install encoredev/tap/encore
 ```
 
-Deploying also needs an [Encore account](https://app.encore.dev) and an AWS or GCP account to connect to it.
+Deploying also needs an [Encore account](https://app.encore.dev) on [Pro or Enterprise](https://encore.dev/pricing) and an AWS account or Google Cloud project. Your cloud provider bills separately for the resources you deploy.
 
 ## Step 1: Create the project
 
-Create a directory for the project and install Directus with the Encore SDK. The entry file imports `@directus/api` and `@directus/storage` directly, so they are installed as dependencies of their own.
+Install the Directus CLI and the Encore Cloud SDK. These steps target Directus 12.7.0 and Encore 2.0.6.
 
 ```bash [Terminal]
 mkdir my-directus && cd my-directus
 git init
 npm init -y
 npm pkg set type=module
-npm i directus @directus/api @directus/storage @encore.dev/sdk
+npm i --save-exact directus@12.7.0 @encore.dev/sdk@2.0.6
 echo 26 > .nvmrc
 ```
 
-Encore builds the production image on the Node.js version in `.nvmrc`. Add a `.gitignore` for the installed packages:
+Encore builds the production image on the Node.js version in `.nvmrc`. Keep packages, local files and secrets out of Git:
 
 ```bash [.gitignore]
-node_modules
+node_modules/
+uploads/
+.env
+secrets.user.toml
+.encore/
 ```
 
 ## Step 2: Describe the app
@@ -68,17 +65,17 @@ Create `encore.app.json` to mark the root of the Encore app, and `encore.gateway
 }
 ```
 
-Then describe Directus as a service, the unit Encore runs, builds and deploys, in `encore.service.json`. `entry` is the file the production image starts, and `dev.cmd` is the command `encore run` starts it with. Encore bundles the entry file for production, and `bundle.external` keeps the Directus packages out of the bundle as regular `node_modules`, since Directus loads its migrations, extensions and Studio files from disk. The `expose` rule routes every request on the `api` gateway to Directus (`{*rest}` matches any path).
+Then describe Directus as a service, the unit Encore runs, builds and deploys, in `encore.service.json`. `dev.cmd` runs `server.ts` locally. For production, the build copies the script and npm manifests into the release directory and installs dependencies from the lockfile. Directus loads migrations, extensions and Studio files from disk, so this preserves the package layout and nested dependencies. `start` runs the same script in the release. The `expose` rule routes every request on the `api` gateway to Directus (`{*rest}` matches any path).
 
 ```json [encore.service.json]
 {
   "name": "directus",
   "lang": "typescript",
-  "entry": "server.ts",
   "dev": { "cmd": ["node", "server.ts"] },
   "build": {
-    "bundle": { "external": ["directus", "@directus/api", "@directus/storage"] }
+    "cmd": ["sh", "-c", "cp server.ts package.json package-lock.json \"$ENCORE_OUTPUT_DIR\" && cd \"$ENCORE_OUTPUT_DIR\" && npm ci --omit=dev"]
   },
+  "start": ["node", "server.ts"],
   "api": {
     "specs": [{ "type": "http", "prefix": "/", "name": "directus" }],
     "expose": [{ "gateway": "api", "path": "/{*rest}" }]
@@ -88,24 +85,21 @@ Then describe Directus as a service, the unit Encore runs, builds and deploys, i
 
 ## Step 3: Start Directus from Encore
 
-Create `server.ts`, which declares the infrastructure, sets the [configuration variables](/configuration/general) Directus reads, and then starts Directus in the same process.
+Create `server.ts`, which declares the infrastructure, sets the [configuration variables](/configuration/general) Directus reads, and runs the Directus CLI to bootstrap and start the server.
 
 ```ts [server.ts]
-import { spawnSync } from 'node:child_process'
-import http from 'node:http'
-import { syncBuiltinESMExports } from 'node:module'
+import { spawn, spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+import directus from 'directus/package.json' with { type: 'json' }
 import { appMeta, gateway } from '@encore.dev/sdk/env'
 import { secret } from '@encore.dev/sdk/config'
 import { Database } from '@encore.dev/sdk/storage/postgres'
 import { Database as Redis } from '@encore.dev/sdk/storage/redis'
-import { instrumentHTTP } from '@encore.dev/sdk/tracing/node'
-import { StorageManager } from '@directus/storage'
-import { EncoreBucketDriver } from './storage.ts'
 
 // Directus's own migrations manage the schema, so it connects with admin access.
 const db = new Database('directus')
 
-// Shared cache and messages for when Directus runs as several instances.
+// Shared cache, messages and scheduling for when Directus runs as several instances.
 const redis = new Redis('directus-cache')
 
 /** The secret Directus signs tokens with: a random string of at least 32 characters. */
@@ -114,7 +108,10 @@ const directusSecret = secret('DirectusSecret')
 /** The password of the first admin user, created on the first start. */
 const adminPassword = secret('DirectusAdminPassword')
 
-const local = appMeta().environment.cloud === 'local'
+const uploadsBucket = secret('UploadsBucket')
+
+const cloud = appMeta().environment.cloud
+const local = cloud === 'local'
 const env = process.env
 
 // Locally the connection string points at a Unix socket and has no hostname,
@@ -128,6 +125,8 @@ if (!local) {
   env.CACHE_ENABLED ||= 'true'
   env.CACHE_STORE ||= 'redis'
   env.CACHE_AUTO_PURGE ||= 'true'
+  // Scheduled Flows run once across all instances, not once per instance.
+  env.SYNCHRONIZATION_STORE ||= 'redis'
 }
 
 // Encore passes the address to listen on as ENCORE_LISTEN_ADDR (host:port).
@@ -141,94 +140,54 @@ env.PUBLIC_URL ||= gateway('api').url
 env.SECRET ||= directusSecret() || (local ? 'local-development-only-secret-0123456789' : '')
 env.ADMIN_EMAIL ||= 'admin@example.com'
 env.ADMIN_PASSWORD ||= adminPassword() || (local ? 'directus' : '')
-env.STORAGE_LOCATIONS = 'encore'
+
+// Local files stay on disk. In the cloud, use the service identity.
+if (local) {
+  env.STORAGE_LOCATIONS = 'local'
+  env.STORAGE_LOCAL_DRIVER = 'local'
+  env.STORAGE_LOCAL_ROOT = './uploads'
+} else if (cloud === 'aws') {
+  if (!env.AWS_REGION) throw new Error('Expected AWS_REGION on ECS')
+  env.STORAGE_LOCATIONS = 's3'
+  env.STORAGE_S3_DRIVER = 's3'
+  env.STORAGE_S3_BUCKET = uploadsBucket()
+  env.STORAGE_S3_REGION = env.AWS_REGION
+} else if (cloud === 'gcp') {
+  env.STORAGE_LOCATIONS = 'gcs'
+  env.STORAGE_GCS_DRIVER = 'gcs'
+  env.STORAGE_GCS_BUCKET = uploadsBucket()
+} else {
+  throw new Error('Configure a storage driver for this environment')
+}
 
 // Install Directus's system tables on the first start and migrate them on
 // later ones, creating the first admin user along with them.
-const bootstrap = spawnSync(process.execPath, ['node_modules/directus/cli.js', 'bootstrap'], {
+const cli = join('node_modules', 'directus', directus.bin.directus)
+const bootstrap = spawnSync(process.execPath, [cli, 'bootstrap'], {
   stdio: 'inherit',
 })
 if (bootstrap.status !== 0) process.exit(bootstrap.status ?? 1)
 
-// Uploaded files go to the Encore bucket instead of the container's disk.
-const { _cache } = await import('@directus/api/storage/index')
-const storage = new StorageManager()
-storage.registerDriver('encore', EncoreBucketDriver as never)
-storage.registerLocation('encore', { driver: 'encore', options: {} })
-_cache.storage = storage
-
-// Wrapping the server Directus creates gives every request a trace in Encore.
-// Directus imports node:http as a namespace, which only sees the change once
-// the built-in module's exports are synced.
-const createServer = http.createServer
-http.createServer = ((handler: http.RequestListener) =>
-  createServer(instrumentHTTP(handler))) as typeof http.createServer
-syncBuiltinESMExports()
-
-const { startServer } = await import('@directus/api/server')
-await startServer()
+const server = spawn(process.execPath, [cli, 'start'], {
+  stdio: 'inherit',
+})
+process.on('SIGTERM', () => server.kill('SIGTERM'))
+process.on('SIGINT', () => server.kill('SIGINT'))
+server.on('exit', (code) => process.exit(code ?? 1))
 ```
 
-`PUBLIC_URL` points at the `api` gateway in every environment, and the first admin user is `admin@example.com`, with its password read from a secret once deployed. Variables you set yourself take precedence over these defaults, as does any other [Directus configuration](/configuration/general) you add to the environment.
+The gateway sets the public URL by default. You can override `PUBLIC_URL`, `SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` and the cache settings in your environment. The script sets the database, listen address, upload location and deployed Redis connection directly. Redis synchronizes scheduled Flows across replicas.
 
-## Step 4: Store files in an Encore bucket
+## Step 4: Choose file storage
 
-Directus writes uploads through a storage driver. Create `storage.ts` with a driver that reads and writes the objects of an Encore bucket, which `server.ts` registers as the `encore` storage location.
+The [Directus storage drivers](/configuration/files) accept the actual cloud bucket name. Encore SDK 2.0.6 doesn't expose that name for a bucket declared in code, so this guide uses a separate bucket. No cloud account is needed for the local test.
 
-```ts [storage.ts]
-import { Readable } from 'node:stream'
-import type { ReadableStream } from 'node:stream/web'
-import { Bucket } from '@encore.dev/sdk/storage/objects'
+Before you deploy, create a private bucket or choose a dedicated one in your account. Record its name without `s3://` or `gs://`. In step 6 you'll save it as `UploadsBucket` for the deployed environment. Configure access for the running service once its identity exists.
 
-const files = new Bucket('directus-files')
+- **AWS** — Use Amazon ECS and an S3 bucket in the same region. Allow the [ECS task role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html) to list that bucket and read, write and delete its objects. For large files, include permission to abort multipart uploads.
+- **Google Cloud** — Use Cloud Run. Grant the [service identity](https://docs.cloud.google.com/run/docs/securing/service-identity) the Storage Object User role on that bucket.
 
-type Range = { start?: number; end?: number }
-
-export class EncoreBucketDriver {
-  async read(path: string, options?: { range?: Range }) {
-    const { start, end } = options?.range ?? {}
-    const range =
-      start !== undefined || end !== undefined
-        ? { offset: start ?? 0, length: end === undefined ? undefined : end - (start ?? 0) + 1 }
-        : undefined
-    const download = await files.download(path, { range })
-    return Readable.fromWeb(download.stream() as ReadableStream)
-  }
-
-  async write(path: string, content: Readable, type?: string) {
-    await files.uploadStream(path, content, { contentType: type })
-  }
-
-  async delete(path: string) {
-    await files.remove(path)
-  }
-
-  async stat(path: string) {
-    const attrs = await files.attrs(path)
-    return { size: attrs.size, modified: attrs.lastModified ?? new Date() }
-  }
-
-  async exists(path: string) {
-    return files.exists(path)
-  }
-
-  async copy(src: string, dest: string) {
-    const download = await files.download(src)
-    await files.uploadStream(dest, download.stream())
-  }
-
-  async move(src: string, dest: string) {
-    await this.copy(src, dest)
-    await files.remove(src)
-  }
-
-  async *list(prefix = '') {
-    for await (const entry of files.list({ prefix })) yield entry.name
-  }
-}
-```
-
-Directus requests byte ranges with an inclusive `end`, which the driver turns into the offset and length the bucket reads.
+Leave the driver credentials unset so the drivers use the service's identity. Local uploads stay on your machine when you deploy.
 
 ## Step 5: Run Directus locally
 
@@ -238,26 +197,42 @@ Start the app from the project's root.
 encore run
 ```
 
-The first start installs the Directus system tables and creates the admin user. Open the Studio at `http://api.localhost:4000/admin` and log in as `admin@example.com` with the password `directus`. The development dashboard linked in your terminal shows a trace for every request.
+The first start installs the Directus system tables and creates the admin user. Open the Studio at `http://api.localhost:4000/admin` and log in as `admin@example.com` with the password `directus`. In **File Library**, upload a small image, download it and compare it with the original. Check `./uploads` for the stored file. If you see a different port in the terminal, use that port in the Studio URL.
 
 ## Step 6: Deploy to AWS or GCP
 
-Deployed environments read the token secret and the admin password from Encore secrets. Set them for your production environments with the Encore CLI, which reads each value from stdin:
+Deployments go through the Encore Platform, which builds each pushed Git commit into a container image and provisions the service, database and Redis in an AWS or GCP account you connect to it.
 
-```bash [Terminal]
-node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" | encore secret set --service directus --type production DirectusSecret
-encore secret set --service directus --type production DirectusAdminPassword
-```
-
-Deployments go through the Encore Platform, which builds each pushed Git commit into a container image and provisions the database, bucket and Redis in an AWS or GCP account you connect in the [Encore dashboard](https://app.encore.dev). Log in with an Encore account, link the app and deploy a branch to an environment.
+Log in, and link the app to the Encore Platform. Linking creates the app there, records its ID in `encore.app.json` and adds an `encore` Git remote.
 
 ```bash [Terminal]
 encore auth login
-encore platform link --new
-encore deploy new --env production --branch main
+encore platform link
 ```
 
-Once the deployment is live, open `/admin` on the `api` gateway's URL, which the Encore dashboard lists for the environment, and log in as `admin@example.com` with the password you set. Change the admin's email address under **User Directory** afterwards, since the address is only used to create the user on the first start.
+In the [Encore dashboard](https://app.encore.dev), connect your AWS or GCP account and create an environment named `production` with **Manual deployment**, as Encore's [AWS](https://encore.dev/docs/platform/deploy/aws) and [GCP](https://encore.dev/docs/platform/deploy/gcp) guides describe. New apps also come with a `staging` environment on Encore Cloud that deploys every push to `main`: to deploy only to your own cloud, set it to manual deployment under **staging** > **Settings** > **Deployment** before you push.
+
+Use a fresh signing secret and a unique admin password, and enter the bucket name from step 4 at the last prompt. Set them for `production` with the Encore CLI, which reads each value from stdin:
+
+```bash [Terminal]
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" | encore secret set --service directus --env production DirectusSecret
+encore secret set --service directus --env production DirectusAdminPassword
+encore secret set --service directus --env production UploadsBucket
+```
+
+The Encore Platform builds from Git, so commit the project and push it, then deploy the branch to `production`:
+
+```bash [Terminal]
+git add .gitignore .nvmrc package.json package-lock.json encore.app.json encore.gateway.json encore.service.json server.ts
+git commit -m "Deploy Directus with Encore"
+git push encore HEAD:refs/heads/directus-deploy
+encore deploy new --env production --commit HEAD --wait
+encore env list
+```
+
+Grant bucket access as described in step 4 before accepting uploads. Once the deployment is live, open `/admin` on the `api` gateway's URL, which the Encore dashboard lists for the environment, and log in as `admin@example.com` with the password you set. Change the admin's email address under **User Directory** afterwards, since the address is only used to create the user on the first start.
+
+Upload and download a new image. Look for its object in the cloud bucket. If the driver reports access denied, check that you granted access to the running task or service account and that the bucket name is correct. The identity used for deployment may be different.
 
 ## Next Steps
 
